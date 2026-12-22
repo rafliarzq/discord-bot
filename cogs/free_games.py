@@ -197,6 +197,189 @@ class FreeGames(commands.Cog):
             log.exception("Gagal mengirim pengumuman game")
             return False
 
+
+    async def fetch_steam_games(self):
+        if not self.session or self.session.closed:
+            return []
+
+        url = "https://store.steampowered.com/api/featuredcategories/"
+
+        try:
+            async with self.session.get(
+                url,
+                params={"cc": "id", "l": "id"},
+                headers={"User-Agent": "PelayanSFC/1.0"},
+            ) as response:
+                if response.status != 200:
+                    log.warning(
+                        "Steam API HTTP %s",
+                        response.status,
+                    )
+                    return []
+
+                data = await response.json(content_type=None)
+
+                results = []
+
+                for category in ("new_releases", "specials"):
+                    bucket = data.get(category, {})
+                    items = (
+                        bucket.get("items", [])
+                        if isinstance(bucket, dict)
+                        else []
+                    )
+
+                    for game in items:
+                        if not isinstance(game, dict):
+                            continue
+
+                        if category == "specials":
+                            if int(game.get("discount_percent", 0) or 0) <= 0:
+                                continue
+
+                        results.append((category, game))
+
+                return results
+
+        except (aiohttp.ClientError, ValueError):
+            log.exception("Gagal mengambil data Steam")
+            return []
+
+    @staticmethod
+    def format_steam_price(value, currency="IDR"):
+        if value is None:
+            return "Tidak tersedia"
+
+        try:
+            amount = int(value) / 100
+
+            if currency == "IDR":
+                return "Rp" + f"{amount:,.0f}".replace(",", ".")
+
+            return f"{currency} {amount:,.2f}"
+
+        except (ValueError, TypeError):
+            return "Tidak tersedia"
+
+    async def send_steam_game(self, category, game):
+        channel = self.bot.get_channel(self.channel_id)
+
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(
+                    self.channel_id
+                )
+            except discord.HTTPException:
+                log.exception("Channel Steam tidak ditemukan")
+                return False
+
+        app_id = str(game.get("id", "")).strip()
+        name = str(game.get("name", "Game Steam"))[:250]
+
+        if not app_id:
+            return False
+
+        currency = str(game.get("currency") or "IDR")
+        discount = int(game.get("discount_percent", 0) or 0)
+
+        if category == "new_releases":
+            label = "🆕 GAME BARU RILIS"
+            color = discord.Color.blue()
+        else:
+            label = "🔥 STEAM SPECIAL PROMO"
+            color = discord.Color.orange()
+
+        embed = discord.Embed(
+            title=f"🎮 {name}",
+            url=f"https://store.steampowered.com/app/{app_id}/",
+            description=label,
+            color=color,
+        )
+
+        original = game.get("original_price")
+        final = game.get("final_price")
+
+        if discount > 0 and original is not None:
+            price_text = (
+                f"~~{self.format_steam_price(original, currency)}~~"
+                f" → **{self.format_steam_price(final, currency)}**"
+            )
+        elif final is not None:
+            price_text = self.format_steam_price(final, currency)
+        else:
+            price_text = "Harga tidak tersedia"
+
+        embed.add_field(
+            name="Harga",
+            value=price_text,
+            inline=True,
+        )
+
+        if discount > 0:
+            embed.add_field(
+                name="Diskon",
+                value=f"**-{discount}%**",
+                inline=True,
+            )
+
+        image_url = (
+            game.get("header_image")
+            or game.get("large_capsule_image")
+        )
+
+        if image_url:
+            embed.set_image(url=image_url)
+
+        embed.add_field(
+            name="Platform",
+            value="Steam",
+            inline=True,
+        )
+
+        embed.set_footer(
+            text="Sumber: Steam Store Indonesia"
+        )
+
+        try:
+            await channel.send(
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return True
+
+        except discord.HTTPException:
+            log.exception("Gagal mengirim notifikasi Steam")
+            return False
+
+    async def check_steam_games(self):
+        games = await self.fetch_steam_games()
+        posted = 0
+
+        for category, game in games:
+            game_id = str(game.get("id", "")).strip()
+            sent_key = f"steam:{game_id}"
+
+            if not game_id or sent_key in self.sent_ids:
+                continue
+
+            success = await self.send_steam_game(category, game)
+
+            if success:
+                self.sent_ids.add(sent_key)
+                posted += 1
+
+                try:
+                    self.save_sent_ids()
+                except OSError:
+                    log.exception("Gagal menyimpan ID game Steam")
+
+        log.info(
+            "Steam check selesai: %s game baru diumumkan",
+            posted,
+        )
+
+        return posted
+
     @games.command(
         name="cek",
         description="Periksa game gratis Epic Games dan Steam sekarang",
@@ -233,6 +416,8 @@ class FreeGames(commands.Cog):
                     self.save_sent_ids()
                 except OSError:
                     log.exception("Gagal menyimpan database game")
+
+        posted += await self.check_steam_games()
 
         if posted:
             message = (
@@ -273,6 +458,8 @@ class FreeGames(commands.Cog):
                     self.save_sent_ids()
                 except OSError:
                     log.exception("Gagal menyimpan database game")
+
+        await self.check_steam_games()
 
     @check_games.before_loop
     async def before_check_games(self):

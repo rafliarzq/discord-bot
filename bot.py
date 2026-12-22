@@ -39,8 +39,6 @@ logging.basicConfig(
 )
 
 # DAVE / Discord Voice diagnostics
-logging.getLogger("discord.gateway").setLevel(logging.DEBUG)
-logging.getLogger("discord.voice_state").setLevel(logging.DEBUG)
 
 log = logging.getLogger("PelayanSFC")
 
@@ -150,18 +148,6 @@ tree_cls=PermissionTree
         )
 
         # ==================================
-        # INSPECT APPLICATION COMMANDS
-        # ==================================
-
-        commands_before = self.tree.get_commands()
-
-        log.info(
-            "Commands before sync: %s",
-            [command.name for command in commands_before]
-        )
-
-
-        # ==================================
         # GUILD SLASH COMMAND SYNC
         # ==================================
 
@@ -177,27 +163,18 @@ tree_cls=PermissionTree
             # Sinkronkan ke Discord
             synced = await self.tree.sync(guild=guild)
 
-            # Sinkronisasi global untuk menghapus command lama
+            # Hapus command global agar tidak terjadi duplikasi
+            self.tree.clear_commands(guild=None)
             global_synced = await self.tree.sync()
 
             log.info(
-                "Global sync successful: %s commands",
+                "Global commands remaining: %s",
                 len(global_synced)
             )
 
             log.info(
                 "Guild sync successful: %s commands",
                 len(synced)
-            )
-
-            # Periksa command yang tersimpan di Discord
-            remote_commands = await self.tree.fetch_commands(
-                guild=guild
-            )
-
-            log.info(
-                "Remote commands: %s",
-                [command.name for command in remote_commands]
             )
 
         except Exception:
