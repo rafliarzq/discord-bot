@@ -1,50 +1,28 @@
-import shlex
-import os
-import re
 import asyncio
 import logging
-from collections import defaultdict, deque
-from urllib.parse import urlparse
+import os
+import sqlite3
+from collections import defaultdict
+from pathlib import Path
 
 import discord
-from discord.ext import commands
-from discord import app_commands
-
 import yt_dlp
-
-# Spotify integration
-try:
-    import spotipy
-    from spotipy.oauth2 import SpotifyClientCredentials
-except ImportError:
-    spotipy = None
-    SpotifyClientCredentials = None
-
+from discord import app_commands
+from discord.ext import commands
 
 log = logging.getLogger("Music")
 
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Library Opus khusus Termux
+OPUS_PATH = "/data/data/com.termux/files/usr/lib/libopus.so"
+
 if not discord.opus.is_loaded():
     try:
-        discord.opus.load_opus(
-            "/data/data/com.termux/files/usr/lib/libopus.so"
-        )
-        log.info("Opus library loaded successfully")
+        discord.opus.load_opus(OPUS_PATH)
+        log.info("Opus berhasil dimuat.")
     except Exception:
-        log.exception("Failed to load Opus library")
-
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
-FFMPEG_OPTIONS = {
-    "before_options": (
-        "-nostdin "
-        "-reconnect 1 "
-        "-reconnect_streamed 1 "
-        "-reconnect_delay_max 5"
-    ),
-    "options": "-vn"
-}
+        log.exception("Gagal memuat library Opus.")
 
 YDL_OPTIONS = {
     "format": "bestaudio/best",
@@ -54,692 +32,402 @@ YDL_OPTIONS = {
     "extract_flat": False,
     "socket_timeout": 20,
     "retries": 3,
-"js_runtimes": {
-    "node": {}
-},
+    "fragment_retries": 3,
+    "js_runtimes": {"node": {}},
 }
 
-YDL_SEARCH_OPTIONS = {
-    **YDL_OPTIONS,
-    "extract_flat": "in_playlist",
-}
+FFMPEG_BEFORE = (
+    "-nostdin -reconnect 1 -reconnect_streamed 1 "
+    "-reconnect_delay_max 5"
+)
 
-SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
-SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
-
-
-# ==========================================
-# SPOTIFY CLIENT
-# ==========================================
-
-spotify = None
-
-if (
-    spotipy
-    and SPOTIFY_CLIENT_ID
-    and SPOTIFY_CLIENT_SECRET
-):
-    try:
-        auth = SpotifyClientCredentials(
-            client_id=SPOTIFY_CLIENT_ID,
-            client_secret=SPOTIFY_CLIENT_SECRET
-        )
-
-        spotify = spotipy.Spotify(
-            auth_manager=auth,
-            requests_timeout=15,
-            retries=2
-        )
-
-        log.info("Spotify integration enabled")
-
-    except Exception:
-        log.exception("Spotify initialization failed")
+FFMPEG_OPTIONS = "-vn -loglevel error"
 
 
-# ==========================================
-# MUSIC COG
-# ==========================================
+class Music(commands.Cog):
+    music = app_commands.Group(
+        name="music",
+        description="Pemutar musik YouTube Pelayan SFC"
+    )
 
-class Music(
-    commands.GroupCog,
-    group_name="music",
-    group_description="Music player commands"
-):
-    def __init__(self, bot: commands.Bot):
+    def __init__(self, bot):
         self.bot = bot
-
-        self.queues = defaultdict(deque)
+        self.queues = defaultdict(list)
         self.current = {}
         self.volumes = defaultdict(lambda: 0.5)
-        self.channels = {}
-        self.locks = defaultdict(asyncio.Lock)
+        self.text_channels = {}
+        self.stopping = set()
 
-    # ======================================
-    # HELPERS
-    # ======================================
-
-    async def respond(
-        self,
-        interaction: discord.Interaction,
-        content: str,
-        ephemeral: bool = False
-    ):
-        if interaction.response.is_done():
-            await interaction.followup.send(
-                content,
-                ephemeral=ephemeral
-            )
-        else:
-            await interaction.response.send_message(
-                content,
-                ephemeral=ephemeral
-            )
-
-    def is_spotify_url(self, query: str) -> bool:
-        return (
-            "open.spotify.com/track/" in query
-            or "spotify:track:" in query
-        )
-
-    def get_spotify_track_id(self, query: str):
-        match = re.search(
-            r"(?:track/|spotify:track:)([a-zA-Z0-9]+)",
-            query
-        )
-
-        return match.group(1) if match else None
-
-    def is_url(self, query: str) -> bool:
-        try:
-            parsed = urlparse(query)
-            return parsed.scheme in ("http", "https")
-        except Exception:
-            return False
-
-    async def run_ytdlp(self, query: str, search=False):
-        options = (
-            YDL_SEARCH_OPTIONS if search
-            else YDL_OPTIONS
-        )
-
+    async def extract_track(self, query):
         def extract():
-            with yt_dlp.YoutubeDL(options) as ydl:
-                return ydl.extract_info(
-                    query,
-                    download=False
-                )
+            with yt_dlp.YoutubeDL(YDL_OPTIONS) as ydl:
+                search = query
+
+                if not query.startswith(("http://", "https://")):
+                    search = f"ytsearch1:{query}"
+
+                info = ydl.extract_info(search, download=False)
+
+                if "entries" in info:
+                    info = next(
+                        (entry for entry in info["entries"] if entry),
+                        None
+                    )
+
+                if not info:
+                    return None
+
+                return {
+                    "title": info.get("title", "Unknown"),
+                    "webpage_url": info.get("webpage_url") or query,
+                    "duration": info.get("duration"),
+                }
 
         return await asyncio.to_thread(extract)
 
-    # ======================================
-    # SPOTIFY RESOLVER
-    # ======================================
+    async def get_stream_url(self, webpage_url):
+        def extract():
+            with yt_dlp.YoutubeDL(YDL_OPTIONS) as ydl:
+                info = ydl.extract_info(webpage_url, download=False)
 
-    async def resolve_spotify(self, query: str):
-        if not spotify:
-            raise RuntimeError(
-                "Spotify belum dikonfigurasi. "
-                "Periksa SPOTIFY_CLIENT_ID dan "
-                "SPOTIFY_CLIENT_SECRET di .env"
-            )
+                if "entries" in info:
+                    info = next(
+                        (entry for entry in info["entries"] if entry),
+                        None
+                    )
 
-        track_id = self.get_spotify_track_id(query)
+                if not info:
+                    raise RuntimeError("Video tidak ditemukan.")
 
-        if not track_id:
-            raise RuntimeError("Link Spotify tidak valid.")
+                return info["url"]
 
-        def get_track():
-            return spotify.track(track_id)
+        return await asyncio.to_thread(extract)
 
-        track = await asyncio.to_thread(get_track)
+    def format_duration(self, seconds):
+        if seconds is None:
+            return "Live / Tidak diketahui"
 
-        title = track["name"]
+        minutes, seconds = divmod(int(seconds), 60)
+        hours, minutes = divmod(minutes, 60)
 
-        artists = ", ".join(
-            artist["name"]
-            for artist in track["artists"]
-        )
+        if hours:
+            return f"{hours}:{minutes:02d}:{seconds:02d}"
 
-        search_query = f"{title} {artists}"
+        return f"{minutes}:{seconds:02d}"
 
-        log.info(
-            "Resolving Spotify track: %s",
-            search_query
-        )
-
-        info = await self.run_ytdlp(
-            f"ytsearch1:{search_query}",
-            search=True
-        )
-
-        entries = info.get("entries", [])
-
-        if not entries:
-            raise RuntimeError(
-                "Lagu Spotify tidak ditemukan di YouTube."
-            )
-
-        result = entries[0]
-
-        return {
-            "title": title,
-            "artist": artists,
-"url": result.get("webpage_url") or result.get("original_url"),
-            "requester": None,
-        }
-
-    # ======================================
-    # YOUTUBE RESOLVER
-    # ======================================
-
-
-    async def resolve_youtube(self, query: str):
-        search_query = query if self.is_url(query) else f"ytsearch1:{query}"
-
-        info = await self.run_ytdlp(
-            search_query,
-            search=not self.is_url(query)
-        )
-
-        if info.get("entries"):
-            info = info["entries"][0]
-
-        if not info:
-            raise RuntimeError("Lagu tidak ditemukan.")
-
-        url = (
-            info.get("webpage_url")
-            or info.get("original_url")
-        )
-
-        # Hasil ytsearch terkadang hanya memberikan ID video.
-        if not url:
-            video_id = info.get("id")
-            if video_id:
-                url = f"https://www.youtube.com/watch?v={video_id}"
-
-        if not url or not self.is_url(url):
-            raise RuntimeError(
-                f"URL video tidak ditemukan. Data hasil: {info}"
-            )
-
-        return {
-            "title": info.get("title", "Unknown title"),
-            "artist": info.get("uploader", "Unknown artist"),
-            "url": url,
-            "requester": None,
-        }
-
-        # ======================================
-        # TRACK RESOLVER
-        # ======================================
-
-    async def resolve_track(self, query: str):
-        if self.is_spotify_url(query):
-            return await self.resolve_spotify(query)
-
-        return await self.resolve_youtube(query)
-
-    # ======================================
-    # GET VOICE CLIENT
-    # ======================================
-
-    async def get_voice(self, interaction):
-        if not interaction.guild:
-            raise RuntimeError(
-                "Command hanya bisa digunakan di server."
-            )
-
+    async def ensure_voice(self, interaction):
         if not interaction.user.voice:
-            raise RuntimeError(
-                "Kamu harus masuk voice channel terlebih dahulu."
+            await interaction.followup.send(
+                "❌ Kamu harus masuk voice channel terlebih dahulu.",
+                ephemeral=True
             )
+            return None
 
         channel = interaction.user.voice.channel
-
         voice = interaction.guild.voice_client
 
-        if voice is None:
-            voice = await channel.connect()
+        if voice and voice.channel != channel:
+            await interaction.followup.send(
+                "❌ Bot sedang digunakan di voice channel lain.",
+                ephemeral=True
+            )
+            return None
 
-        elif voice.channel != channel:
-            await voice.move_to(channel)
+        if voice is None:
+            try:
+                voice = await channel.connect(timeout=30, reconnect=True)
+            except Exception as error:
+                log.exception("Gagal terhubung ke voice channel.")
+                await interaction.followup.send(
+                    f"❌ Gagal masuk voice channel: {error}",
+                    ephemeral=True
+                )
+                return None
 
         return voice
 
-    # ======================================
-    # START NEXT TRACK
-    # ======================================
+    async def start_next(self, guild_id):
+        guild = self.bot.get_guild(guild_id)
 
+        if guild is None:
+            return
 
-    async def play_next(self, guild_id: int):
-        async with self.locks[guild_id]:
-            guild = self.bot.get_guild(guild_id)
+        voice = guild.voice_client
 
-            if guild is None:
-                return
+        if voice is None or not voice.is_connected():
+            return
 
-            voice = guild.voice_client
+        if voice.is_playing() or voice.is_paused():
+            return
 
-            if voice is None or not voice.is_connected():
-                return
+        if not self.queues[guild_id]:
+            self.current.pop(guild_id, None)
+            return
 
-            if voice.is_playing() or voice.is_paused():
-                return
-
-            if not self.queues[guild_id]:
-                self.current.pop(guild_id, None)
-                return
-
-            track = self.queues[guild_id].popleft()
-
-            try:
-                # Refresh stream URL when the track starts.
-                info = await self.run_ytdlp(track["url"])
-
-                if info.get("entries"):
-                    info = info["entries"][0]
-
-                stream_url = info.get("url")
-
-                if not stream_url:
-                    raise RuntimeError(
-                        "Audio stream URL tidak ditemukan."
-                    )
-
-                headers = info.get("http_headers", {})
-
-                header_string = "".join(
-                    f"{key}: {value}\r\n"
-                    for key, value in headers.items()
-                )
-
-                ffmpeg_before = (
-                    FFMPEG_OPTIONS["before_options"]
-                    + " -headers "
-                    + shlex.quote(header_string)
-                )
-
-
-                source = discord.PCMVolumeTransformer(
-                    discord.FFmpegPCMAudio(
-                        stream_url,
-                        before_options=ffmpeg_before,
-                        options=FFMPEG_OPTIONS["options"]
-                    ),
-                    volume=self.volumes[guild_id]
-                )
-
-                self.current[guild_id] = track
-
-                def after_play(error):
-                    if error:
-                        log.error("Playback error: %s", error)
-
-                    voice.send_audio_packet = original_send
-                    log.info("Total audio packets sent: %s", packet_count)
-
-                    try:
-                        self.bot.loop.call_soon_threadsafe(
-                            lambda: asyncio.create_task(
-                                self.play_next(guild_id)
-                            )
-                        )
-                    except RuntimeError:
-                        log.warning("Event loop is already closed.")
-
-                packet_count = 0
-                original_send = voice.send_audio_packet
-
-                def diagnostic_send(data, *, encode=True):
-                    nonlocal packet_count
-                    packet_count += 1
-
-                    if packet_count <= 3 or packet_count % 100 == 0:
-                        log.info(
-                            "Audio packet #%s | bytes=%s | encode=%s",
-                            packet_count,
-                            len(data) if data else 0,
-                            encode
-                        )
-
-                    try:
-                        result = original_send(data, encode=encode)
-                        if packet_count == 1:
-                            log.info(
-                                "First audio packet successfully passed to send_audio_packet"
-                            )
-                        return result
-                    except Exception:
-                        log.exception(
-                            "Failed to send audio packet #%s",
-                            packet_count
-                        )
-                        raise
-
-                voice.send_audio_packet = diagnostic_send
-
-                channel = self.channels.get(guild_id)
-
-                if channel:
-                    await channel.send(
-                        f"🎵 Sekarang memutar: **{track['title']}**"
-                    )
-
-                log.info("Playing: %s", track["title"])
-
-            except Exception:
-                log.exception(
-                    "Failed to play track: %s",
-                    track.get("title")
-                )
-
-                voice.play(source, after=after_play)
-
-                log.info("=== PLAYBACK DIAGNOSTIC ===")
-                log.info("Voice channel: %s", voice.channel)
-                log.info("Voice connected: %s", voice.is_connected())
-                log.info("Voice playing: %s", voice.is_playing())
-                log.info("Voice paused: %s", voice.is_paused())
-                log.info("Voice latency: %s", voice.latency)
-                log.info("Voice websocket exists: %s", voice.ws is not None)
-                log.info("Voice secret key exists: %s", bool(voice.secret_key))
-                log.info("Voice session ID exists: %s", bool(voice.session_id))
-                log.info("Audio source: %s", type(voice.source).__name__)
-                log.info("Opus loaded: %s", discord.opus.is_loaded())
-
-                try:
-                    process = source.original._process
-                    log.info("FFmpeg process poll: %s", process.poll())
-                except Exception:
-                    log.exception("Cannot inspect FFmpeg process")
-
-                log.info("===========================")
-
-                channel = self.channels.get(guild_id)
-
-                if channel:
-                    try:
-                        await channel.send(
-                            "⚠️ Gagal memutar lagu: "
-                            f"**{track['title']}**. "
-                            "Mencoba lagu berikutnya..."
-                        )
-                    except discord.HTTPException:
-                        pass
-
-                self.bot.loop.call_soon(
-                    lambda: asyncio.create_task(
-                        self.play_next(guild_id)
-                    )
-                )
-
-
-    # ======================================
-    # PLAY COMMAND
-    # ======================================
-
-    @app_commands.command(
-        name="play",
-        description="Play music from YouTube or Spotify"
-    )
-    @app_commands.describe(
-        query="YouTube URL, Spotify URL, or song name"
-    )
-    async def play(
-        self,
-        interaction: discord.Interaction,
-        query: str
-    ):
-        # Respond immediately to prevent Unknown interaction.
-        await interaction.response.defer(
-            thinking=True
-        )
+        track = self.queues[guild_id].pop(0)
 
         try:
-            voice = await self.get_voice(interaction)
+            stream_url = await self.get_stream_url(
+                track["webpage_url"]
+            )
 
-            track = await self.resolve_track(query)
+            source = discord.PCMVolumeTransformer(
+                discord.FFmpegPCMAudio(
+                    stream_url,
+                    before_options=FFMPEG_BEFORE,
+                    options=FFMPEG_OPTIONS
+                ),
+                volume=self.volumes[guild_id]
+            )
 
-            track["requester"] = interaction.user.display_name
+            self.current[guild_id] = track
 
-            guild_id = interaction.guild.id
+            def after_play(error):
+                if error:
+                    log.error("Audio player error: %s", error)
 
-            self.channels[guild_id] = interaction.channel
+                future = asyncio.run_coroutine_threadsafe(
+                    self.after_track(guild_id),
+                    self.bot.loop
+                )
 
-            self.queues[guild_id].append(track)
+                try:
+                    future.result(timeout=10)
+                except Exception:
+                    log.exception("Gagal menjalankan lagu berikutnya.")
 
-            if not voice.is_playing() and not voice.is_paused():
-                await self.play_next(guild_id)
+            voice.play(source, after=after_play)
 
-            else:
+            channel = self.bot.get_channel(
+                self.text_channels.get(guild_id)
+            )
+
+            log.info(
+                "VOICE CHECK | connected=%s | playing=%s | opus=%s",
+                voice.is_connected(),
+                voice.is_playing(),
+                discord.opus.is_loaded()
+            )
+
+            if channel:
+                embed = discord.Embed(
+                    title="🎵 Sekarang Memutar",
+                    description=f"**[{track['title']}]({track['webpage_url']})**",
+                    color=discord.Color.blurple()
+                )
+                embed.add_field(
+                    name="Durasi",
+                    value=self.format_duration(track["duration"])
+                )
+                await channel.send(embed=embed)
+
+            log.info("Playing: %s", track["title"])
+
+        except Exception as error:
+            log.exception("Gagal memutar lagu.")
+
+            channel = self.bot.get_channel(
+                self.text_channels.get(guild_id)
+            )
+
+            if channel:
+                await channel.send(
+                    f"⚠️ Gagal memutar **{track['title']}**: "
+                    f"`{str(error)[:300]}`"
+                )
+
+            await self.start_next(guild_id)
+
+    async def after_track(self, guild_id):
+        if guild_id in self.stopping:
+            self.stopping.discard(guild_id)
+            return
+
+        self.current.pop(guild_id, None)
+        await self.start_next(guild_id)
+
+    @music.command(name="play", description="Putar lagu dari YouTube")
+    @app_commands.describe(query="Judul lagu atau URL YouTube")
+    async def play(self, interaction: discord.Interaction, query: str):
+        await interaction.response.defer()
+
+        if not interaction.guild:
+            await interaction.followup.send(
+                "Perintah ini hanya bisa digunakan di server."
+            )
+            return
+
+        voice = await self.ensure_voice(interaction)
+        if voice is None:
+            return
+
+        self.text_channels[interaction.guild_id] = interaction.channel_id
+
+        try:
+            track = await self.extract_track(query)
+
+            if not track:
                 await interaction.followup.send(
-                    f"➕ Ditambahkan ke antrean: "
-                    f"**{track['title']}**"
+                    "❌ Lagu tidak ditemukan."
                 )
                 return
 
-            await interaction.followup.send(
-                f"✅ Berhasil menambahkan: "
-                f"**{track['title']}**"
-            )
+            track["requester"] = interaction.user.display_name
+            guild_id = interaction.guild_id
+
+            if voice.is_playing() or voice.is_paused():
+                self.queues[guild_id].append(track)
+
+                await interaction.followup.send(
+                    f"📥 Ditambahkan ke antrean: **{track['title']}**"
+                )
+            else:
+                self.queues[guild_id].insert(0, track)
+                await interaction.followup.send(
+                    f"🔎 Lagu ditemukan: **{track['title']}**"
+                )
+                await self.start_next(guild_id)
 
         except Exception as error:
-            log.exception("Play command failed")
-
+            log.exception("Gagal mencari lagu.")
             await interaction.followup.send(
-                f"❌ Gagal memutar lagu: {error}",
-                ephemeral=True
+                f"❌ Gagal mencari lagu: `{str(error)[:300]}`"
             )
 
-    # ======================================
-    # PAUSE COMMAND
-    # ======================================
-
-    @app_commands.command(
-        name="pause",
-        description="Pause current music"
-    )
+    @music.command(name="pause", description="Jeda lagu")
     async def pause(self, interaction: discord.Interaction):
         voice = interaction.guild.voice_client
 
         if voice and voice.is_playing():
             voice.pause()
-            await interaction.response.send_message(
-                "⏸️ Musik dijeda."
-            )
+            await interaction.response.send_message("⏸️ Musik dijeda.")
         else:
             await interaction.response.send_message(
-                "Tidak ada musik yang sedang diputar.",
+                "❌ Tidak ada lagu yang sedang diputar.",
                 ephemeral=True
             )
 
-    # ======================================
-    # RESUME COMMAND
-    # ======================================
-
-    @app_commands.command(
-        name="resume",
-        description="Resume current music"
-    )
+    @music.command(name="resume", description="Lanjutkan lagu")
     async def resume(self, interaction: discord.Interaction):
         voice = interaction.guild.voice_client
 
         if voice and voice.is_paused():
             voice.resume()
-            await interaction.response.send_message(
-                "▶️ Musik dilanjutkan."
-            )
+            await interaction.response.send_message("▶️ Musik dilanjutkan.")
         else:
             await interaction.response.send_message(
-                "Tidak ada musik yang sedang dijeda.",
+                "❌ Tidak ada lagu yang dijeda.",
                 ephemeral=True
             )
 
-    # ======================================
-    # SKIP COMMAND
-    # ======================================
-
-    @app_commands.command(
-        name="skip",
-        description="Skip current music"
-    )
+    @music.command(name="skip", description="Lewati lagu")
     async def skip(self, interaction: discord.Interaction):
         voice = interaction.guild.voice_client
 
         if voice and (voice.is_playing() or voice.is_paused()):
             voice.stop()
-
-            await interaction.response.send_message(
-                "⏭️ Lagu dilewati."
-            )
+            await interaction.response.send_message("⏭️ Lagu dilewati.")
         else:
             await interaction.response.send_message(
-                "Tidak ada lagu yang sedang diputar.",
+                "❌ Tidak ada lagu yang sedang diputar.",
                 ephemeral=True
             )
 
-    # ======================================
-    # QUEUE COMMAND
-    # ======================================
-
-    @app_commands.command(
-        name="queue",
-        description="Show music queue"
-    )
-    async def queue(self, interaction: discord.Interaction):
-        guild_id = interaction.guild.id
-
-        current = self.current.get(guild_id)
-        queue = self.queues[guild_id]
-
-        embed = discord.Embed(
-            title="🎵 Music Queue",
-            color=discord.Color.blurple()
-        )
-
-        if current:
-            embed.add_field(
-                name="Now Playing",
-                value=f"🎶 {current['title']}",
-                inline=False
-            )
-
-        if queue:
-            songs = []
-
-            for index, track in enumerate(
-                list(queue)[:15],
-                start=1
-            ):
-                songs.append(
-                    f"`{index}.` {track['title']}"
-                )
-
-            embed.add_field(
-                name="Up Next",
-                value="\n".join(songs),
-                inline=False
-            )
-        else:
-            embed.add_field(
-                name="Up Next",
-                value="Antrean kosong.",
-                inline=False
-            )
-
-        await interaction.response.send_message(
-            embed=embed
-        )
-
-    # ======================================
-    # STOP COMMAND
-    # ======================================
-
-    @app_commands.command(
-        name="stop",
-        description="Stop music and clear queue"
-    )
+    @music.command(name="stop", description="Hentikan musik dan kosongkan antrean")
     async def stop(self, interaction: discord.Interaction):
-        guild_id = interaction.guild.id
+        guild_id = interaction.guild_id
         voice = interaction.guild.voice_client
 
         self.queues[guild_id].clear()
         self.current.pop(guild_id, None)
 
         if voice and (voice.is_playing() or voice.is_paused()):
+            self.stopping.add(guild_id)
             voice.stop()
 
         await interaction.response.send_message(
-            "⏹️ Musik dihentikan dan antrean dibersihkan."
+            "⏹️ Musik dihentikan dan antrean dikosongkan."
         )
 
-    # ======================================
-    # LEAVE COMMAND
-    # ======================================
-
-    @app_commands.command(
-        name="leave",
-        description="Disconnect from voice channel"
-    )
+    @music.command(name="leave", description="Keluarkan bot dari voice channel")
     async def leave(self, interaction: discord.Interaction):
-        guild_id = interaction.guild.id
+        guild_id = interaction.guild_id
         voice = interaction.guild.voice_client
 
         self.queues[guild_id].clear()
         self.current.pop(guild_id, None)
 
         if voice:
+            self.stopping.add(guild_id)
             await voice.disconnect(force=True)
 
-            await interaction.response.send_message(
-                "👋 Bot keluar dari voice channel."
-            )
-        else:
-            await interaction.response.send_message(
-                "Bot tidak sedang berada di voice channel.",
-                ephemeral=True
+        await interaction.response.send_message(
+            "👋 Bot keluar dari voice channel."
+        )
+
+    @music.command(name="queue", description="Lihat antrean lagu")
+    async def queue(self, interaction: discord.Interaction):
+        guild_id = interaction.guild_id
+        tracks = self.queues[guild_id]
+        current = self.current.get(guild_id)
+
+        embed = discord.Embed(
+            title="🎶 Music Queue",
+            color=discord.Color.blurple()
+        )
+
+        if current:
+            embed.add_field(
+                name="Sedang Diputar",
+                value=f"**{current['title']}**",
+                inline=False
             )
 
-    # ======================================
-    # VOLUME COMMAND
-    # ======================================
+        if tracks:
+            lines = []
 
-    @app_commands.command(
-        name="volume",
-        description="Set music volume (0-200)"
-    )
-    @app_commands.describe(
-        volume="Volume percentage (0-200)"
-    )
+            for index, track in enumerate(tracks[:15], start=1):
+                lines.append(
+                    f"`{index}.` **{track['title']}** "
+                    f"({self.format_duration(track['duration'])})"
+                )
+
+            embed.add_field(
+                name=f"Antrean ({len(tracks)} lagu)",
+                value="\n".join(lines),
+                inline=False
+            )
+        elif not current:
+            embed.description = "Antrean masih kosong."
+
+        await interaction.response.send_message(embed=embed)
+
+    @music.command(name="volume", description="Atur volume musik")
+    @app_commands.describe(level="Volume dari 0 sampai 200")
+    @app_commands.choices(level=[
+        app_commands.Choice(name=f"{value}%", value=value)
+        for value in (0, 25, 50, 75, 100, 125, 150, 175, 200)
+    ])
     async def volume(
         self,
         interaction: discord.Interaction,
-        volume: app_commands.Range[int, 0, 200]
+        level: app_commands.Choice[int]
     ):
-        guild_id = interaction.guild.id
-
-        self.volumes[guild_id] = volume / 100
+        guild_id = interaction.guild_id
+        volume = level.value / 100
+        self.volumes[guild_id] = volume
 
         voice = interaction.guild.voice_client
 
         if voice and voice.source:
-            if isinstance(
-                voice.source,
-                discord.PCMVolumeTransformer
-            ):
-                voice.source.volume = volume / 100
+            if isinstance(voice.source, discord.PCMVolumeTransformer):
+                voice.source.volume = volume
 
         await interaction.response.send_message(
-            f"🔊 Volume diatur ke **{volume}%**."
+            f"🔊 Volume diatur ke **{level.value}%**."
         )
 
 
-# ==========================================
-# SETUP
-# ==========================================
-
-async def setup(bot: commands.Bot):
+async def setup(bot):
     await bot.add_cog(Music(bot))
-    log.info("Music cog loaded successfully")
+    log.info("Music cog berhasil dimuat.")
