@@ -9,7 +9,7 @@ from discord.ext import commands, tasks
 log = logging.getLogger("PelayanSFC.GitHub")
 
 REPO_OWNER = "rafliarzq"
-REPO_NAME = "modern_discord_ai"
+REPO_NAME = "discord-bot"
 BRANCH = "main"
 
 CHANNEL_ID = 1572927150749777951
