@@ -1,4 +1,4 @@
-
+import shlex
 import os
 import re
 import asyncio
@@ -23,14 +23,14 @@ except ImportError:
 
 log = logging.getLogger("Music")
 
-# Load Opus library for Discord voice playback
 if not discord.opus.is_loaded():
     try:
-        discord.opus.load_opus("libopus.so")
+        discord.opus.load_opus(
+            "/data/data/com.termux/files/usr/lib/libopus.so"
+        )
         log.info("Opus library loaded successfully")
     except Exception:
         log.exception("Failed to load Opus library")
-
 
 # ==========================================
 # CONFIGURATION
@@ -54,6 +54,9 @@ YDL_OPTIONS = {
     "extract_flat": False,
     "socket_timeout": 20,
     "retries": 3,
+"js_runtimes": {
+    "node": {}
+},
 }
 
 YDL_SEARCH_OPTIONS = {
@@ -345,10 +348,25 @@ class Music(
                         "Audio stream URL tidak ditemukan."
                     )
 
+                headers = info.get("http_headers", {})
+
+                header_string = "".join(
+                    f"{key}: {value}\r\n"
+                    for key, value in headers.items()
+                )
+
+                ffmpeg_before = (
+                    FFMPEG_OPTIONS["before_options"]
+                    + " -headers "
+                    + shlex.quote(header_string)
+                )
+
+
                 source = discord.PCMVolumeTransformer(
                     discord.FFmpegPCMAudio(
-                        stream_url,
-                        **FFMPEG_OPTIONS
+                        "sine=frequency=440:duration=10",
+                        before_options="-f lavfi",
+                        options="-f s16le -ar 48000 -ac 2"
                     ),
                     volume=self.volumes[guild_id]
                 )
@@ -359,6 +377,9 @@ class Music(
                     if error:
                         log.error("Playback error: %s", error)
 
+                    voice.send_audio_packet = original_send
+                    log.info("Total audio packets sent: %s", packet_count)
+
                     try:
                         self.bot.loop.call_soon_threadsafe(
                             lambda: asyncio.create_task(
@@ -368,22 +389,54 @@ class Music(
                     except RuntimeError:
                         log.warning("Event loop is already closed.")
 
+                packet_count = 0
+                original_send = voice.send_audio_packet
+
+def diagnostic_send(data, *, encode=True):
+    nonlocal packet_count
+    packet_count += 1
+
+    if packet_count <= 3 or packet_count % 100 == 0:
+        log.info(
+            "Audio packet #%s | bytes=%s | encode=%s",
+            packet_count,
+            len(data) if data else 0,
+            encode
+        )
+
+    try:
+        result = original_send(data, encode=encode)
+        if packet_count == 1:
+            log.info("First audio packet successfully passed to send_audio_packet")
+        return result
+    except Exception:
+        log.exception("Failed to send audio packet #%s", packet_count)
+        raise
+                voice.send_audio_packet = diagnostic_send
+
                 voice.play(source, after=after_play)
-                log.info("Voice websocket: %s", voice.ws is not None)
-                log.info("Voice secret key exists: %s", bool(voice.secret_key))
-                log.info("Voice session ID exists: %s", bool(voice.session_id))
-                log.info("Voice client type: %s", type(voice).__name__)
-                log.info("Audio source type: %s", type(voice.source).__name__)
-                log.info("Audio source volume: %s", source.volume)
-                log.info("Opus loaded: %s", discord.opus.is_loaded())
-                log.info(
-                    "Voice latency: %s",
-                    getattr(voice, "latency", None)
-                )
+
                 log.info("=== PLAYBACK DIAGNOSTIC ===")
+                log.info("Voice channel: %s", voice.channel)
+                me = voice.guild.me
+                member_voice = me.voice if me else None
+                permissions = voice.channel.permissions_for(me) if me else None
+
+                log.info("Bot self-muted: %s", getattr(member_voice, "self_mute", None))
+                log.info("Bot self-deafened: %s", getattr(member_voice, "self_deaf", None))
+                log.info("Bot server-muted: %s", getattr(member_voice, "mute", None))
+                log.info("Bot server-deafened: %s", getattr(member_voice, "deaf", None))
+                log.info("Bot can speak: %s", getattr(permissions, "speak", None))
+
                 log.info("Voice connected: %s", voice.is_connected())
                 log.info("Voice playing: %s", voice.is_playing())
                 log.info("Voice paused: %s", voice.is_paused())
+                log.info("Voice latency: %s", voice.latency)
+                log.info("Voice websocket exists: %s", voice.ws is not None)
+                log.info("Voice secret key exists: %s", bool(voice.secret_key))
+                log.info("Voice session ID exists: %s", bool(voice.session_id))
+                log.info("Audio source: %s", type(voice.source).__name__)
+                log.info("Opus loaded: %s", discord.opus.is_loaded())
 
                 try:
                     process = source.original._process
@@ -407,6 +460,28 @@ class Music(
                     "Failed to play track: %s",
                     track.get("title")
                 )
+
+                voice.play(source, after=after_play)
+
+                log.info("=== PLAYBACK DIAGNOSTIC ===")
+                log.info("Voice channel: %s", voice.channel)
+                log.info("Voice connected: %s", voice.is_connected())
+                log.info("Voice playing: %s", voice.is_playing())
+                log.info("Voice paused: %s", voice.is_paused())
+                log.info("Voice latency: %s", voice.latency)
+                log.info("Voice websocket exists: %s", voice.ws is not None)
+                log.info("Voice secret key exists: %s", bool(voice.secret_key))
+                log.info("Voice session ID exists: %s", bool(voice.session_id))
+                log.info("Audio source: %s", type(voice.source).__name__)
+                log.info("Opus loaded: %s", discord.opus.is_loaded())
+
+                try:
+                    process = source.original._process
+                    log.info("FFmpeg process poll: %s", process.poll())
+                except Exception:
+                    log.exception("Cannot inspect FFmpeg process")
+
+                log.info("===========================")
 
                 channel = self.channels.get(guild_id)
 

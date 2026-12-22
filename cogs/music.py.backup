@@ -1,4 +1,4 @@
-
+import shlex
 import os
 import re
 import asyncio
@@ -23,6 +23,14 @@ except ImportError:
 
 log = logging.getLogger("Music")
 
+if not discord.opus.is_loaded():
+    try:
+        discord.opus.load_opus(
+            "/data/data/com.termux/files/usr/lib/libopus.so"
+        )
+        log.info("Opus library loaded successfully")
+    except Exception:
+        log.exception("Failed to load Opus library")
 
 # ==========================================
 # CONFIGURATION
@@ -46,6 +54,9 @@ YDL_OPTIONS = {
     "extract_flat": False,
     "socket_timeout": 20,
     "retries": 3,
+"js_runtimes": {
+    "node": {}
+},
 }
 
 YDL_SEARCH_OPTIONS = {
@@ -223,46 +234,46 @@ class Music(
     # ======================================
 
 
-async def resolve_youtube(self, query: str):
-    search_query = query if self.is_url(query) else f"ytsearch1:{query}"
+    async def resolve_youtube(self, query: str):
+        search_query = query if self.is_url(query) else f"ytsearch1:{query}"
 
-    info = await self.run_ytdlp(
-        search_query,
-        search=not self.is_url(query)
-    )
-
-    if info.get("entries"):
-        info = info["entries"][0]
-
-    if not info:
-        raise RuntimeError("Lagu tidak ditemukan.")
-
-    url = (
-        info.get("webpage_url")
-        or info.get("original_url")
-    )
-
-    # Hasil ytsearch terkadang hanya memberikan ID video.
-    if not url:
-        video_id = info.get("id")
-        if video_id:
-            url = f"https://www.youtube.com/watch?v={video_id}"
-
-    if not url or not self.is_url(url):
-        raise RuntimeError(
-            f"URL video tidak ditemukan. Data hasil: {info}"
+        info = await self.run_ytdlp(
+            search_query,
+            search=not self.is_url(query)
         )
 
-    return {
-        "title": info.get("title", "Unknown title"),
-        "artist": info.get("uploader", "Unknown artist"),
-        "url": url,
-        "requester": None,
-    }
+        if info.get("entries"):
+            info = info["entries"][0]
 
-    # ======================================
-    # TRACK RESOLVER
-    # ======================================
+        if not info:
+            raise RuntimeError("Lagu tidak ditemukan.")
+
+        url = (
+            info.get("webpage_url")
+            or info.get("original_url")
+        )
+
+        # Hasil ytsearch terkadang hanya memberikan ID video.
+        if not url:
+            video_id = info.get("id")
+            if video_id:
+                url = f"https://www.youtube.com/watch?v={video_id}"
+
+        if not url or not self.is_url(url):
+            raise RuntimeError(
+                f"URL video tidak ditemukan. Data hasil: {info}"
+            )
+
+        return {
+            "title": info.get("title", "Unknown title"),
+            "artist": info.get("uploader", "Unknown artist"),
+            "url": url,
+            "requester": None,
+        }
+
+        # ======================================
+        # TRACK RESOLVER
+        # ======================================
 
     async def resolve_track(self, query: str):
         if self.is_spotify_url(query):
@@ -301,10 +312,9 @@ async def resolve_youtube(self, query: str):
     # START NEXT TRACK
     # ======================================
 
+
     async def play_next(self, guild_id: int):
-
         async with self.locks[guild_id]:
-
             guild = self.bot.get_guild(guild_id)
 
             if guild is None:
@@ -338,10 +348,25 @@ async def resolve_youtube(self, query: str):
                         "Audio stream URL tidak ditemukan."
                     )
 
+                headers = info.get("http_headers", {})
+
+                header_string = "".join(
+                    f"{key}: {value}\r\n"
+                    for key, value in headers.items()
+                )
+
+                ffmpeg_before = (
+                    FFMPEG_OPTIONS["before_options"]
+                    + " -headers "
+                    + shlex.quote(header_string)
+                )
+
+
                 source = discord.PCMVolumeTransformer(
                     discord.FFmpegPCMAudio(
                         stream_url,
-                        **FFMPEG_OPTIONS
+                        before_options=ffmpeg_before,
+                        options=FFMPEG_OPTIONS["options"]
                     ),
                     volume=self.volumes[guild_id]
                 )
@@ -350,10 +375,10 @@ async def resolve_youtube(self, query: str):
 
                 def after_play(error):
                     if error:
-                        log.error(
-                            "Playback error: %s",
-                            error
-                        )
+                        log.error("Playback error: %s", error)
+
+                    voice.send_audio_packet = original_send
+                    log.info("Total audio packets sent: %s", packet_count)
 
                     try:
                         self.bot.loop.call_soon_threadsafe(
@@ -362,33 +387,75 @@ async def resolve_youtube(self, query: str):
                             )
                         )
                     except RuntimeError:
-                        log.warning(
-                            "Event loop is already closed."
+                        log.warning("Event loop is already closed.")
+
+                packet_count = 0
+                original_send = voice.send_audio_packet
+
+                def diagnostic_send(data, *, encode=True):
+                    nonlocal packet_count
+                    packet_count += 1
+
+                    if packet_count <= 3 or packet_count % 100 == 0:
+                        log.info(
+                            "Audio packet #%s | bytes=%s | encode=%s",
+                            packet_count,
+                            len(data) if data else 0,
+                            encode
                         )
 
-                voice.play(
-                    source,
-                    after=after_play
-                )
+                    try:
+                        result = original_send(data, encode=encode)
+                        if packet_count == 1:
+                            log.info(
+                                "First audio packet successfully passed to send_audio_packet"
+                            )
+                        return result
+                    except Exception:
+                        log.exception(
+                            "Failed to send audio packet #%s",
+                            packet_count
+                        )
+                        raise
+
+                voice.send_audio_packet = diagnostic_send
 
                 channel = self.channels.get(guild_id)
 
                 if channel:
                     await channel.send(
-                        f"🎵 Sekarang memutar: "
-                        f"**{track['title']}**"
+                        f"🎵 Sekarang memutar: **{track['title']}**"
                     )
 
-                log.info(
-                    "Playing: %s",
-                    track["title"]
-                )
+                log.info("Playing: %s", track["title"])
 
             except Exception:
                 log.exception(
                     "Failed to play track: %s",
                     track.get("title")
                 )
+
+                voice.play(source, after=after_play)
+
+                log.info("=== PLAYBACK DIAGNOSTIC ===")
+                log.info("Voice channel: %s", voice.channel)
+                log.info("Voice connected: %s", voice.is_connected())
+                log.info("Voice playing: %s", voice.is_playing())
+                log.info("Voice paused: %s", voice.is_paused())
+                log.info("Voice latency: %s", voice.latency)
+                log.info("Voice websocket exists: %s", voice.ws is not None)
+                log.info("Voice secret key exists: %s", bool(voice.secret_key))
+                log.info("Voice session ID exists: %s", bool(voice.session_id))
+                log.info("Audio source: %s", type(voice.source).__name__)
+                log.info("Opus loaded: %s", discord.opus.is_loaded())
+
+                try:
+                    process = source.original._process
+                    log.info("FFmpeg process poll: %s", process.poll())
+                except Exception:
+                    log.exception("Cannot inspect FFmpeg process")
+
+                log.info("===========================")
 
                 channel = self.channels.get(guild_id)
 
@@ -407,6 +474,7 @@ async def resolve_youtube(self, query: str):
                         self.play_next(guild_id)
                     )
                 )
+
 
     # ======================================
     # PLAY COMMAND

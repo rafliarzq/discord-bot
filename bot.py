@@ -38,6 +38,10 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
 )
 
+# DAVE / Discord Voice diagnostics
+logging.getLogger("discord.gateway").setLevel(logging.DEBUG)
+logging.getLogger("discord.voice_state").setLevel(logging.DEBUG)
+
 log = logging.getLogger("PelayanSFC")
 
 
@@ -156,15 +160,6 @@ tree_cls=PermissionTree
             [command.name for command in commands_before]
         )
 
-        music_group = self.tree.get_command("music")
-
-        if music_group:
-            log.info(
-                "Music subcommands: %s",
-                [command.name for command in music_group.commands]
-            )
-        else:
-            log.warning("Music command group was not registered!")
 
         # ==================================
         # GUILD SLASH COMMAND SYNC

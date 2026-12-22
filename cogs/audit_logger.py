@@ -116,15 +116,30 @@ class AuditLogger(commands.Cog):
 
         if entry:
             changes = []
+            before = entry.changes.before
+            after = entry.changes.after
 
-            for change in entry.changes:
-                before = str(change.before)
-                after = str(change.after)
+
+
+        if entry:
+            changes = []
+            before = entry.changes.before
+            after = entry.changes.after
+
+            for attribute in dir(before):
+                if attribute.startswith("_"):
+                    continue
+
+                old_value = getattr(before, attribute, None)
+                new_value = getattr(after, attribute, None)
+
+                if old_value == new_value:
+                    continue
 
                 changes.append(
-                    f"**{change.attribute}**\n"
-                    f"Sebelum: `{before[:200]}`\n"
-                    f"Sesudah: `{after[:200]}`"
+                    f"**{attribute}**\n"
+                    f"Sebelum: `{str(old_value)[:200]}`\n"
+                    f"Sesudah: `{str(new_value)[:200]}`"
                 )
 
             if changes:
@@ -133,6 +148,7 @@ class AuditLogger(commands.Cog):
                     value="\n\n".join(changes)[:1024],
                     inline=False
                 )
+
 
         embed.set_footer(text=f"Server: {guild.name}")
 
