@@ -177,6 +177,14 @@ tree_cls=PermissionTree
             # Sinkronkan ke Discord
             synced = await self.tree.sync(guild=guild)
 
+            # Sinkronisasi global untuk menghapus command lama
+            global_synced = await self.tree.sync()
+
+            log.info(
+                "Global sync successful: %s commands",
+                len(global_synced)
+            )
+
             log.info(
                 "Guild sync successful: %s commands",
                 len(synced)
