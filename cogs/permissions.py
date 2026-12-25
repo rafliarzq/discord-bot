@@ -14,6 +14,9 @@ DB_PATH = BASE_DIR / "data" / "permissions.db"
 DEFAULT_USER_COMMANDS = {
     "help",
     "balance",
+    "pay",
+    "daily",
+    "richest",
     "ai chat",
     "rank",
     "leaderboard",
