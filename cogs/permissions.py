@@ -25,7 +25,7 @@ DEFAULT_USER_COMMANDS = {
     "stop",
 }
 
-DEFAULT_USER_ROOTS = {"games"}
+DEFAULT_USER_ROOTS = {"games", "fish", "gamble"}
 
 
 def initialize_database():
