@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 import discord
+import wavelink
 from discord.ext import commands
 from dotenv import load_dotenv
 
@@ -15,10 +16,13 @@ from dotenv import load_dotenv
 # ==========================================
 
 BASE_DIR = Path(__file__).resolve().parent
-
 load_dotenv(BASE_DIR / ".env")
-
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 TOKEN = os.getenv("DISCORD_TOKEN")
+LAVALINK_HOST = os.getenv("LAVALINK_HOST")
+LAVALINK_PORT = os.getenv("LAVALINK_PORT")
+LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD")
 BOT_PREFIX = os.getenv("BOT_PREFIX", "!")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
@@ -111,6 +115,26 @@ tree_cls=PermissionTree
 
         loaded = 0
         failed = 0
+
+        # ==================================
+        # LAVALINK CONNECTION
+        # ==================================
+
+        try:
+            node = wavelink.Node(
+                uri=f"http://{LAVALINK_HOST}:{LAVALINK_PORT}",
+                password=LAVALINK_PASSWORD
+            )
+
+            await wavelink.Pool.connect(
+                nodes=[node],
+                client=self
+            )
+
+            log.info("Lavalink connected successfully.")
+
+        except Exception:
+            log.exception("Failed to connect to Lavalink.")
 
         # ==================================
         # AUTO LOAD COGS
