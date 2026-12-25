@@ -13,6 +13,7 @@ DB_PATH = BASE_DIR / "data" / "permissions.db"
 # Command yang secara default boleh digunakan semua member.
 DEFAULT_USER_COMMANDS = {
     "help",
+    "balance",
     "ai chat",
     "rank",
     "leaderboard",
@@ -25,7 +26,7 @@ DEFAULT_USER_COMMANDS = {
     "stop",
 }
 
-DEFAULT_USER_ROOTS = {"games", "fish", "gamble"}
+DEFAULT_USER_ROOTS = {"games", "fish", "gamble", "work"}
 
 
 def initialize_database():
