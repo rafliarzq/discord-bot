@@ -28,17 +28,46 @@ class Music(commands.Cog):
         self.volumes = defaultdict(lambda: 0.5)
         self.text_channels = {}
 
+
     async def extract_track(self, query):
         try:
-            if not query.startswith(("http://", "https://")):
-                query = f"ytsearch:{query}"
+            query = query.strip()
 
-            results = await wavelink.Playable.search(query)
+            # URL YouTube tetap diproses langsung
+            if query.startswith(("http://", "https://")):
+                results = await wavelink.Playable.search(query)
+                track = results[0] if results else None
 
-            if not results:
+            else:
+                # Cari beberapa hasil agar bisa memilih yang paling relevan
+                results = await wavelink.Playable.search(f"ytsearch:{query}")
+
+                if not results:
+                    return None
+
+                import re
+                from difflib import SequenceMatcher
+
+                def normalize(text):
+                    text = text.lower()
+                    text = re.sub(r"\(.*?\)|\[.*?\]", " ", text)
+                    text = re.sub(r"[^a-z0-9\s]", " ", text)
+                    return " ".join(text.split())
+
+                requested = normalize(query)
+
+                def score(item):
+                    title = normalize(item.title)
+                    return SequenceMatcher(None, requested, title).ratio()
+
+                track = max(results, key=score)
+
+                # Hindari memilih hasil yang terlalu jauh dari permintaan
+                if score(track) < 0.35:
+                    return None
+
+            if track is None:
                 return None
-
-            track = results[0]
 
             return {
                 "track": track,
@@ -50,6 +79,7 @@ class Music(commands.Cog):
         except Exception:
             log.exception("Gagal mencari lagu melalui Lavalink.")
             raise
+
 
     def format_duration(self, seconds):
         if seconds is None:

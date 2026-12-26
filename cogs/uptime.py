@@ -63,7 +63,7 @@ class Uptime(commands.Cog):
         )
 
         embed.set_footer(
-            text="Sticky Uptime Panel • Auto Update 1 Second"
+            text="Auto Update"
         )
 
         return embed
@@ -74,7 +74,7 @@ class Uptime(commands.Cog):
     async def cog_unload(self):
         self.update_panel.cancel()
 
-    @tasks.loop(seconds=1)
+    @tasks.loop(seconds=60)
     async def update_panel(self):
         if not self.channel_id or not self.message_id:
             return

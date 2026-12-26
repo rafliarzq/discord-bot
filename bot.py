@@ -179,6 +179,15 @@ tree_cls=PermissionTree
             guild = discord.Object(id=GUILD_ID)
 
             # Hapus definisi command lama khusus server ini
+            music_cmd = self.tree.get_command("music")
+            if music_cmd:
+                log.info(
+                    "Music subcommands: %s",
+                    [cmd.name for cmd in music_cmd.commands]
+                )
+            else:
+                log.error("Music command tidak ditemukan di command tree!")
+
             self.tree.clear_commands(guild=guild)
 
             # Salin command terbaru dari local tree
