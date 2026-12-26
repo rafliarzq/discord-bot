@@ -12,7 +12,7 @@ REPO_OWNER = "rafliarzq"
 REPO_NAME = "discord-bot"
 BRANCH = "main"
 
-CHANNEL_ID = 1572927150749777951
+CHANNEL_ID = 1586315834132004975
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
