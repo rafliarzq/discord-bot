@@ -27,6 +27,9 @@ class Music(commands.Cog):
         self.current = {}
         self.volumes = defaultdict(lambda: 0.5)
         self.text_channels = {}
+        self.now_playing_messages = {}
+        self.now_playing_tasks = {}
+
 
 
     async def extract_track(self, query):
@@ -93,6 +96,153 @@ class Music(commands.Cog):
 
         return f"{minutes}:{seconds:02d}"
 
+    def create_now_playing_embed(self, guild_id):
+        track = self.current.get(guild_id)
+        guild = self.bot.get_guild(guild_id)
+
+        if not track or not guild:
+            return None
+
+        player = guild.voice_client
+        if not isinstance(player, wavelink.Player):
+            return None
+
+        playable = track.get("track")
+        duration = track.get("duration")
+        position = max(0, int(player.position / 1000))
+
+        artist = getattr(playable, "author", None) or "Unknown Artist"
+        artwork = getattr(playable, "artwork", None)
+        source = str(getattr(playable, "source", "Music")).upper()
+
+        if duration:
+            position = min(position, duration)
+            progress = position / duration
+            filled = int(progress * 20)
+            bar = "▰" * filled + "▱" * (20 - filled)
+            progress_text = (
+                f"`{self.format_duration(position)}` "
+                f"{bar} "
+                f"`{self.format_duration(duration)}`"
+            )
+        else:
+            progress_text = f"`{self.format_duration(position)}` 🔴 LIVE"
+
+        if player.paused:
+            status = "⏸️ **Dijeda**"
+            color = discord.Color.orange()
+        else:
+            status = "🟢 **Sedang diputar**"
+            color = discord.Color.from_rgb(88, 101, 242)
+
+        embed = discord.Embed(
+            title="🎶 NOW PLAYING",
+            description=(
+                f"## [{track['title']}]({track['webpage_url']})\n"
+                f"**{artist}**\n\n{status}"
+            ),
+            color=color
+        )
+
+        if artwork:
+            embed.set_thumbnail(url=artwork)
+
+        embed.add_field(
+            name="📊 PROGRESS",
+            value=progress_text,
+            inline=False
+        )
+        embed.add_field(
+            name="🎧 SOURCE",
+            value=f"`{source}`",
+            inline=True
+        )
+        embed.add_field(
+            name="🙋 REQUESTER",
+            value=f"`{track.get('requester', 'Unknown')}`",
+            inline=True
+        )
+        embed.set_footer(
+            text="PELAYAN SFC • MUSIC SYSTEM",
+            icon_url=self.bot.user.display_avatar.url if self.bot.user else None
+        )
+        return embed
+
+    async def refresh_now_playing(self, guild_id):
+        message = self.now_playing_messages.get(guild_id)
+        channel_id = self.text_channels.get(guild_id)
+        channel = self.bot.get_channel(channel_id) if channel_id else None
+        embed = self.create_now_playing_embed(guild_id)
+
+        if not embed or not channel:
+            return
+
+        try:
+            if message:
+                await message.edit(embed=embed)
+            else:
+                self.now_playing_messages[guild_id] = await channel.send(embed=embed)
+        except discord.NotFound:
+            self.now_playing_messages[guild_id] = await channel.send(embed=embed)
+        except Exception:
+            log.exception("Gagal memperbarui NOW PLAYING.")
+
+    async def update_now_playing_loop(self, guild_id):
+        try:
+            while True:
+                guild = self.bot.get_guild(guild_id)
+                if not guild or not self.current.get(guild_id):
+                    break
+
+                player = guild.voice_client
+                if not isinstance(player, wavelink.Player):
+                    break
+
+                if not player.playing and not player.paused:
+                    break
+
+                await self.refresh_now_playing(guild_id)
+                await asyncio.sleep(10)
+
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("NOW PLAYING updater error.")
+        finally:
+            if self.now_playing_tasks.get(guild_id) is asyncio.current_task():
+                self.now_playing_tasks.pop(guild_id, None)
+
+    async def publish_now_playing(self, guild_id, channel, player):
+        old_task = self.now_playing_tasks.get(guild_id)
+        if old_task and not old_task.done():
+            old_task.cancel()
+
+        embed = self.create_now_playing_embed(guild_id)
+        if not embed:
+            return
+
+        message = self.now_playing_messages.get(guild_id)
+
+        try:
+            if message:
+                await message.edit(embed=embed)
+            else:
+                self.now_playing_messages[guild_id] = await channel.send(embed=embed)
+        except discord.NotFound:
+            self.now_playing_messages[guild_id] = await channel.send(embed=embed)
+        except Exception:
+            log.exception("Gagal mengirim NOW PLAYING.")
+            return
+
+        self.now_playing_tasks[guild_id] = asyncio.create_task(
+            self.update_now_playing_loop(guild_id)
+        )
+
+    def cancel_now_playing(self, guild_id):
+        task = self.now_playing_tasks.pop(guild_id, None)
+        if task and not task.done():
+            task.cancel()
+
     async def ensure_voice(self, interaction):
         if not interaction.user.voice:
             await interaction.followup.send(
@@ -157,21 +307,7 @@ class Music(commands.Cog):
             )
 
             if channel:
-                embed = discord.Embed(
-                    title="🎵 Sekarang Memutar",
-                    description=(
-                        f"**[{track['title']}]"
-                        f"({track['webpage_url']})**"
-                    ),
-                    color=discord.Color.blurple()
-                )
-
-                embed.add_field(
-                    name="Durasi",
-                    value=self.format_duration(track["duration"])
-                )
-
-                await channel.send(embed=embed)
+                await self.publish_now_playing(guild_id, channel, player)
 
             log.info("Playing through Lavalink: %s", track["title"])
 
@@ -194,8 +330,12 @@ class Music(commands.Cog):
 
     @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload):
+        if not payload.player or not payload.player.guild:
+            return
+
         guild_id = payload.player.guild.id
 
+        self.cancel_now_playing(guild_id)
         self.current.pop(guild_id, None)
         await self.start_next(guild_id)
 
@@ -268,6 +408,7 @@ class Music(commands.Cog):
 
         if isinstance(player, wavelink.Player) and player.playing:
             await player.pause(True)
+            await self.refresh_now_playing(interaction.guild_id)
             await interaction.response.send_message("⏸️ Musik dijeda.")
         else:
             await interaction.response.send_message(
@@ -281,6 +422,7 @@ class Music(commands.Cog):
 
         if isinstance(player, wavelink.Player) and player.paused:
             await player.pause(False)
+            await self.refresh_now_playing(interaction.guild_id)
             await interaction.response.send_message("▶️ Musik dilanjutkan.")
         else:
             await interaction.response.send_message(
@@ -313,6 +455,7 @@ class Music(commands.Cog):
 
         self.queues[guild_id].clear()
         self.current.pop(guild_id, None)
+        self.cancel_now_playing(guild_id)
 
         if isinstance(player, wavelink.Player):
             await player.stop()
@@ -328,6 +471,7 @@ class Music(commands.Cog):
 
         self.queues[guild_id].clear()
         self.current.pop(guild_id, None)
+        self.cancel_now_playing(guild_id)
 
         if isinstance(player, wavelink.Player):
             await player.disconnect()
